@@ -7,12 +7,16 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
+	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/sryoya/protorand"
 	"github.com/stretchr/testify/assert"
@@ -40,6 +44,106 @@ func TestProtojsonEncoder_WriteError(t *testing.T) {
 	}
 	err := enc.Encode(ev)
 	require.ErrorIs(t, err, writeErr)
+}
+
+func TestProtojsonEncoderReusesGrownBuffer(t *testing.T) {
+	var got bytes.Buffer
+	enc := NewProtojsonEncoder(&got)
+	large := protojsonBenchmarkEvents()[0]
+	large.GetProcessExec().Process.Arguments = string(bytes.Repeat([]byte("x"), 16384))
+	small := protojsonBenchmarkEvents()[1]
+	wantLarge, err := large.MarshalJSON()
+	require.NoError(t, err)
+	wantSmall, err := small.MarshalJSON()
+	require.NoError(t, err)
+
+	require.NoError(t, enc.Encode(large))
+	require.NoError(t, enc.Encode(small))
+	require.Equal(t, append(append(wantLarge, '\n'), append(wantSmall, '\n')...), got.Bytes())
+}
+
+func TestProtojsonEncoderConcurrent(t *testing.T) {
+	const writers = 8
+	const writesPerWriter = 100
+	var out bytes.Buffer
+	enc := NewProtojsonEncoder(&out)
+	events := protojsonBenchmarkEvents()
+	wantLines := make(map[string]int)
+	for _, event := range events {
+		encoded, err := event.MarshalJSON()
+		require.NoError(t, err)
+		wantLines[string(encoded)] = writers * writesPerWriter / len(events)
+	}
+	errs := make(chan error, writers)
+	var wg sync.WaitGroup
+	for writer := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range writesPerWriter {
+				if err := enc.Encode(events[(writer+i)%len(events)]); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	lines := bytes.Split(bytes.TrimSuffix(out.Bytes(), []byte{'\n'}), []byte{'\n'})
+	require.Len(t, lines, writers*writesPerWriter)
+	gotLines := make(map[string]int)
+	for _, line := range lines {
+		require.Truef(t, json.Valid(line), "invalid JSON line: %q", line)
+		gotLines[string(line)]++
+	}
+	require.Equal(t, wantLines, gotLines)
+}
+
+func BenchmarkProtojsonEncoder(b *testing.B) {
+	events := protojsonBenchmarkEvents()
+	enc := NewProtojsonEncoder(io.Discard)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if err := enc.Encode(events[i%len(events)]); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func protojsonBenchmarkEvents() []*tetragon.GetEventsResponse {
+	process := &tetragon.Process{
+		ExecId:       "exec-id",
+		Pid:          wrapperspb.UInt32(12345),
+		Uid:          wrapperspb.UInt32(1000),
+		Cwd:          "/workspace",
+		Binary:       "/usr/bin/stress-ng",
+		Arguments:    "--cpu 2 --fork 1",
+		Flags:        "execve clone",
+		StartTime:    timestamppb.New(time.Unix(1700000000, 123456789)),
+		ParentExecId: "parent-exec-id",
+	}
+	return []*tetragon.GetEventsResponse{
+		{
+			Event: &tetragon.GetEventsResponse_ProcessExec{
+				ProcessExec: &tetragon.ProcessExec{Process: process, Parent: process},
+			},
+			Time:     timestamppb.New(time.Unix(1700000001, 987654321)),
+			NodeName: "node-1",
+		},
+		{
+			Event: &tetragon.GetEventsResponse_ProcessExit{
+				ProcessExit: &tetragon.ProcessExit{Process: process, Parent: process},
+			},
+			Time:     timestamppb.New(time.Unix(1700000002, 987654321)),
+			NodeName: "node-1",
+		},
+	}
 }
 
 func TestCompactEncoder_InvalidEventToString(t *testing.T) {
