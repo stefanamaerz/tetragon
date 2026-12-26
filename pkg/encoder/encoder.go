@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/cilium/tetragon/api/v1/tetragon"
 	"github.com/cilium/tetragon/pkg/arch"
@@ -151,12 +152,13 @@ func (p *CompactEncoder) Encode(v any) error {
 
 type ProtojsonEncoder struct {
 	w io.Writer
+	// mu protects buf and is held until Write returns.
+	mu  sync.Mutex
+	buf []byte
 }
 
 func NewProtojsonEncoder(w io.Writer) *ProtojsonEncoder {
-	return &ProtojsonEncoder{
-		w,
-	}
+	return &ProtojsonEncoder{w: w}
 }
 
 func (p *ProtojsonEncoder) Encode(v any) error {
@@ -166,16 +168,21 @@ func (p *ProtojsonEncoder) Encode(v any) error {
 	if !ok {
 		return ErrInvalidEvent
 	}
-	out, err := protojson.MarshalOptions{
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	var err error
+	p.buf, err = (protojson.MarshalOptions{
 		// Our old exporter's behaviour was to use the snake_case names rather than
 		// camelCase. We want to maintain backward compatibility here so let's do the
 		// same thing in the protojson encoder.
 		UseProtoNames: true,
-	}.Marshal(event)
+	}).MarshalAppend(p.buf[:0], event)
 	if err != nil {
 		return err
 	}
-	if _, err := p.w.Write(append(out, '\n')); err != nil {
+	p.buf = append(p.buf, '\n')
+	if _, err := p.w.Write(p.buf); err != nil {
 		return err
 	}
 	return nil

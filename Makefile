@@ -284,7 +284,7 @@ test: tester-progs tetragon-bpf ## Run Go tests.
 
 # Packages exercised by `make test-race`. Override on the command line to
 # expand or narrow the scope.
-RACE_PKGS ?= ./pkg/sensors ./pkg/metrics/... ./pkg/process/... ./pkg/reader/... ./pkg/server/... ./pkg/ratelimit/...
+RACE_PKGS ?= ./pkg/encoder ./pkg/sensors ./pkg/metrics/... ./pkg/process/... ./pkg/reader/... ./pkg/server/... ./pkg/ratelimit/...
 RACE_TEST_TIMEOUT ?= 30m
 
 .PHONY: test-race
